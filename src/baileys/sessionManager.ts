@@ -1,7 +1,8 @@
 // src/baileys/sessionManager.ts
-import makeWASocket, { 
-    DisconnectReason, 
-    useMultiFileAuthState, 
+import makeWASocket, {
+    DisconnectReason,
+    useMultiFileAuthState,
+    makeCacheableSignalKeyStore,
     WASocket,
     Browsers,
     fetchLatestBaileysVersion
@@ -15,6 +16,7 @@ import pool from '../config/database';
 
 export class SessionManager {
     private sockets: Map<number, WASocket> = new Map();
+    private connectedCompanies: Set<number> = new Set();
     private reconnectTimeouts: Map<number, NodeJS.Timeout> = new Map();
     private baseSessionsDir: string;
 
@@ -34,10 +36,10 @@ export class SessionManager {
     }
 
     /**
-     * Verifica si la sesión de una empresa está activa en memoria.
+     * Verifica si la sesión de una empresa está conectada y lista para enviar.
      */
     public isConnected(companyId: number): boolean {
-        return this.sockets.has(companyId);
+        return this.sockets.has(companyId) && this.connectedCompanies.has(companyId);
     }
 
     /**
@@ -50,24 +52,34 @@ export class SessionManager {
             return existing;
         }
 
+        const pendingReconnect = this.reconnectTimeouts.get(companyId);
+        if (pendingReconnect) {
+            clearTimeout(pendingReconnect);
+            this.reconnectTimeouts.delete(companyId);
+        }
+
         const sessionPath = this.getSessionPath(companyId);
         await fs.mkdir(sessionPath, { recursive: true });
 
         const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
+        const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'silent' });
 
         let waVersion: [number, number, number] | undefined;
         try {
-            const { version } = await fetchLatestBaileysVersion();
+            const { version, isLatest } = await fetchLatestBaileysVersion();
             waVersion = version;
-        } catch {
-            waVersion = [2, 3000, 1043857760];
+            console.log(`[Empresa ${companyId}] Usando WA Web v${version.join('.')} (latest: ${isLatest})`);
+        } catch (err: any) {
+            console.warn(`[Empresa ${companyId}] No se pudo consultar versión WA Web; usando default de Baileys:`, err?.message);
         }
 
         const sock = makeWASocket({
-            version: waVersion,
-            auth: state,
-            printQRInTerminal: false,
-            logger: pino({ level: 'silent' }),
+            ...(waVersion ? { version: waVersion } : {}),
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(state.keys, logger),
+            },
+            logger,
             browser: Browsers.ubuntu('Chrome'),
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 60000,
@@ -106,6 +118,7 @@ export class SessionManager {
 
             // 2. Conexión establecida con éxito
             if (connection === 'open') {
+                this.connectedCompanies.add(companyId);
                 const rawPhone = sock.user?.id ? sock.user.id.split(':')[0].split('@')[0] : null;
                 console.log(`[Empresa ${companyId}] WhatsApp Conectado exitosamente. Teléfono: ${rawPhone}`);
 
@@ -121,6 +134,7 @@ export class SessionManager {
 
             // 3. Conexión cerrada o interrumpida
             if (connection === 'close') {
+                this.connectedCompanies.delete(companyId);
                 const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
                 const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
@@ -184,6 +198,7 @@ export class SessionManager {
         }
 
         const sock = this.sockets.get(companyId);
+        this.connectedCompanies.delete(companyId);
         if (sock) {
             try {
                 await sock.logout();

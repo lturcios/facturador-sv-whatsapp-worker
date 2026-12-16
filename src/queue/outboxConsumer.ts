@@ -54,12 +54,12 @@ export class OutboxConsumer {
         try {
             await client.query('BEGIN');
 
-            // 1. Obtener mensaje pendiente utilizando SKIP LOCKED para no colisionar con otras instancias
+            // 1. Obtener mensaje pendiente o fallido reintentable utilizando SKIP LOCKED
             const { rows } = await client.query(`
                 SELECT id, company_id, reference_type, reference_id, recipient_phone,
                        recipient_name, message_text, pdf_path, json_path, attempts, max_attempts
                 FROM whatsapp_outbox
-                WHERE status = 'pending' AND scheduled_at <= NOW() AND attempts < max_attempts
+                WHERE status IN ('pending', 'failed') AND scheduled_at <= NOW() AND attempts < max_attempts
                 ORDER BY id ASC
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
@@ -95,21 +95,24 @@ export class OutboxConsumer {
             await client.query('COMMIT');
 
             // 3. Verificar si el número de teléfono existe en WhatsApp
-            const jid = `${job.recipient_phone}@s.whatsapp.net`;
+            const lookupJid = `${job.recipient_phone}@s.whatsapp.net`;
             console.log(`[OutboxConsumer] Verificando número ${job.recipient_phone} en WhatsApp...`);
-            
-            const results = await sock.onWhatsApp(jid);
-            const verified = results && results.length > 0 && results[0]?.exists;
+
+            const results = await sock.onWhatsApp(lookupJid);
+            const match = results && results.length > 0 ? results[0] : undefined;
+            const verified = Boolean(match?.exists);
 
             if (!verified) {
                 console.warn(`[OutboxConsumer] Número ${job.recipient_phone} no está registrado en WhatsApp.`);
                 await pool.query(`
                     UPDATE whatsapp_outbox 
-                    SET status = 'invalid_number', last_error = 'Número no registrado en WhatsApp', updated_at = NOW()
+                    SET status = 'invalid_number', last_error = 'Número no registrado en WhatsApp'
                     WHERE id = $1
                 `, [job.id]);
                 return;
             }
+
+            const targetJid = match?.jid || lookupJid;
 
             // 4. Jitter humano anti-ban (espera aleatoria entre 8 y 16 segundos)
             const jitterMs = Math.floor(Math.random() * (16000 - 8000 + 1)) + 8000;
@@ -123,15 +126,15 @@ export class OutboxConsumer {
 
             // 6. Enviar mensajes en secuencia:
             // A. Cuerpo del comprobante en texto
-            console.log(`[OutboxConsumer] Transmitiendo texto a ${jid}...`);
-            await sock.sendMessage(jid, { text: job.message_text });
+            console.log(`[OutboxConsumer] Transmitiendo texto a ${targetJid}...`);
+            await sock.sendMessage(targetJid, { text: job.message_text });
 
             // Pequeño retardo entre mensajes de la misma factura (1.5 segundos)
             await sleep(1500);
 
             // B. Representación Gráfica (PDF)
-            console.log(`[OutboxConsumer] Transmitiendo PDF a ${jid}...`);
-            await sock.sendMessage(jid, {
+            console.log(`[OutboxConsumer] Transmitiendo PDF a ${targetJid}...`);
+            await sock.sendMessage(targetJid, {
                 document: pdfBuffer,
                 mimetype: 'application/pdf',
                 fileName: `${job.reference_id}.pdf`
@@ -140,8 +143,8 @@ export class OutboxConsumer {
             await sleep(1500);
 
             // C. Estructura Electrónica firmada (JSON)
-            console.log(`[OutboxConsumer] Transmitiendo JSON a ${jid}...`);
-            await sock.sendMessage(jid, {
+            console.log(`[OutboxConsumer] Transmitiendo JSON a ${targetJid}...`);
+            await sock.sendMessage(targetJid, {
                 document: jsonBuffer,
                 mimetype: 'application/json',
                 fileName: `${job.reference_id}.json`
