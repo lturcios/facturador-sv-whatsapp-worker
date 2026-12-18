@@ -1,14 +1,23 @@
 // src/server/internalApi.ts
 import express, { Request, Response } from 'express';
 import { SessionManager } from '../baileys/sessionManager';
+import { HeartbeatService } from '../health/heartbeatService';
 
-export function createInternalApp(sessionManager: SessionManager) {
+export function createInternalApp(
+    sessionManager: SessionManager,
+    heartbeatService: HeartbeatService,
+) {
     const app = express();
     app.use(express.json());
 
-    // Healthcheck
+    // Healthcheck enriquecido (retrocompatible con status + uptime)
     app.get('/health', (_req: Request, res: Response) => {
-        res.json({ status: 'ok', uptime: process.uptime() });
+        const snapshot = heartbeatService.getSnapshot();
+        res.json({
+            status: 'ok',
+            uptime: process.uptime(),
+            ...snapshot,
+        });
     });
 
     // Iniciar conexión o solicitar QR
@@ -59,8 +68,8 @@ export function createInternalApp(sessionManager: SessionManager) {
             return;
         }
 
-        const isConnected = sessionManager.isConnected(companyId);
-        res.json({ companyId, isConnected });
+        const diagnostics = sessionManager.getSessionDiagnostics(companyId);
+        res.json({ companyId, ...diagnostics });
     });
 
     return app;

@@ -2,6 +2,7 @@
 import dotenv from 'dotenv';
 import pool from './config/database';
 import { SessionManager } from './baileys/sessionManager';
+import { HeartbeatService } from './health/heartbeatService';
 import { OutboxConsumer } from './queue/outboxConsumer';
 import { createInternalApp } from './server/internalApi';
 
@@ -23,12 +24,13 @@ async function bootstrap() {
         process.exit(1);
     }
 
-    // 2. Instanciar SessionManager y OutboxConsumer
+    // 2. Instanciar SessionManager, HeartbeatService y OutboxConsumer
     const sessionManager = new SessionManager();
-    const outboxConsumer = new OutboxConsumer(sessionManager);
+    const heartbeatService = new HeartbeatService(sessionManager);
+    const outboxConsumer = new OutboxConsumer(sessionManager, heartbeatService);
 
     // 3. Iniciar Servidor HTTP Interno
-    const app = createInternalApp(sessionManager);
+    const app = createInternalApp(sessionManager, heartbeatService);
     const server = app.listen(PORT, '0.0.0.0', () => {
         console.log(`[API Interna] Escuchando en http://0.0.0.0:${PORT}`);
     });
@@ -36,12 +38,14 @@ async function bootstrap() {
     // 4. Restaurar sesiones previas de empresas activas
     await sessionManager.autoRestoreSessions();
 
-    // 5. Iniciar Loop de Consumo del Outbox
+    // 5. Iniciar Heartbeat y Loop de Consumo del Outbox
+    heartbeatService.start();
     outboxConsumer.start(10000); // Sondeo cada 10 segundos
 
     // Manejo de apagado elegante (Graceful Shutdown)
     const shutdown = async (signal: string) => {
         console.log(`\n[Worker] Recibida señal ${signal}. Apagando ordenadamente...`);
+        heartbeatService.stop();
         outboxConsumer.stop();
         server.close();
         await pool.end();

@@ -13,11 +13,13 @@ import pino from 'pino';
 import path from 'path';
 import fs from 'fs/promises';
 import pool from '../config/database';
+import { computeReconnectDelayMs, mapWaMessageStatus } from '../utils/deliveryStatus';
 
 export class SessionManager {
     private sockets: Map<number, WASocket> = new Map();
     private connectedCompanies: Set<number> = new Set();
     private reconnectTimeouts: Map<number, NodeJS.Timeout> = new Map();
+    private reconnectAttempts: Map<number, number> = new Map();
     private baseSessionsDir: string;
 
     constructor() {
@@ -40,6 +42,31 @@ export class SessionManager {
      */
     public isConnected(companyId: number): boolean {
         return this.sockets.has(companyId) && this.connectedCompanies.has(companyId);
+    }
+
+    public getSessionDiagnostics(companyId: number): {
+        isConnected: boolean;
+        hasSocket: boolean;
+        reconnectAttempts: number;
+    } {
+        return {
+            isConnected: this.isConnected(companyId),
+            hasSocket: this.sockets.has(companyId),
+            reconnectAttempts: this.reconnectAttempts.get(companyId) ?? 0,
+        };
+    }
+
+    public getStats(): {
+        connectedSessions: number;
+        totalSessions: number;
+        connectedCompanyIds: number[];
+    } {
+        const connectedCompanyIds = Array.from(this.connectedCompanies).sort((a, b) => a - b);
+        return {
+            connectedSessions: connectedCompanyIds.length,
+            totalSessions: this.sockets.size,
+            connectedCompanyIds,
+        };
     }
 
     /**
@@ -91,6 +118,49 @@ export class SessionManager {
         // Guardar credenciales criptográficas cada vez que se actualicen
         sock.ev.on('creds.update', saveCreds);
 
+        // Tracking de entrega real (SERVER_ACK / DELIVERY_ACK / READ)
+        sock.ev.on('messages.update', async (updates) => {
+            for (const item of updates) {
+                const msgId = item?.key?.id;
+                if (!item?.key?.fromMe || !msgId || item.update?.status === undefined || item.update?.status === null) {
+                    continue;
+                }
+                const mapped = mapWaMessageStatus(item.update.status);
+                if (!mapped) continue;
+
+                try {
+                    await pool.query(
+                        `UPDATE whatsapp_outbox
+                         SET delivery_status = CASE
+                                 WHEN $3 = 'read' THEN 'read'
+                                 WHEN $3 = 'delivered' AND COALESCE(delivery_status, '') <> 'read' THEN 'delivered'
+                                 WHEN $3 = 'server_ack' AND COALESCE(delivery_status, '') NOT IN ('delivered', 'read') THEN 'server_ack'
+                                 WHEN $3 = 'error' AND COALESCE(delivery_status, '') NOT IN ('delivered', 'read') THEN 'error'
+                                 ELSE delivery_status
+                             END,
+                             delivered_at = CASE
+                                 WHEN $3 IN ('delivered', 'read') AND delivered_at IS NULL THEN NOW()
+                                 ELSE delivered_at
+                             END,
+                             read_at = CASE
+                                 WHEN $3 = 'read' AND read_at IS NULL THEN NOW()
+                                 ELSE read_at
+                             END,
+                             updated_at = NOW()
+                         WHERE company_id = $1 AND $2 = ANY(wa_message_ids)`,
+                        [companyId, msgId, mapped],
+                    );
+                } catch (ackErr: any) {
+                    if (ackErr?.code !== '42703') {
+                        console.error(
+                            `[Empresa ${companyId}] Error actualizando ACK (${mapped}) para mensaje ${msgId}:`,
+                            ackErr?.message || ackErr,
+                        );
+                    }
+                }
+            }
+        });
+
         // Monitoreo de ciclo de vida de conexión
         sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
@@ -119,6 +189,7 @@ export class SessionManager {
             // 2. Conexión establecida con éxito
             if (connection === 'open') {
                 this.connectedCompanies.add(companyId);
+                this.reconnectAttempts.delete(companyId);
                 const rawPhone = sock.user?.id ? sock.user.id.split(':')[0].split('@')[0] : null;
                 console.log(`[Empresa ${companyId}] WhatsApp Conectado exitosamente. Teléfono: ${rawPhone}`);
 
@@ -126,7 +197,8 @@ export class SessionManager {
                     `UPDATE whatsapp_sessions 
                      SET status = 'connected', qr_code = null, phone_number = $1, 
                          is_active = true, last_connected_at = NOW(), 
-                         last_disconnect_reason = null, updated_at = NOW() 
+                         last_disconnect_reason = null, reconnect_attempts = 0,
+                         disconnected_since = null, updated_at = NOW() 
                      WHERE company_id = $2`,
                     [rawPhone, companyId]
                 );
@@ -144,6 +216,7 @@ export class SessionManager {
                     // El cliente cerró sesión explícitamente desde su teléfono móvil
                     console.warn(`[Empresa ${companyId}] Sesión revocada desde la app móvil. Limpiando credenciales.`);
                     this.sockets.delete(companyId);
+                    this.reconnectAttempts.delete(companyId);
 
                     try {
                         await fs.rm(sessionPath, { recursive: true, force: true });
@@ -155,6 +228,8 @@ export class SessionManager {
                         `UPDATE whatsapp_sessions 
                          SET status = 'disconnected', qr_code = null, is_active = false, 
                              last_disconnect_reason = 'Sesión revocada desde la app de WhatsApp del teléfono',
+                             reconnect_attempts = 0,
+                             disconnected_since = COALESCE(disconnected_since, NOW()),
                              updated_at = NOW() 
                          WHERE company_id = $1`,
                         [companyId]
@@ -162,22 +237,28 @@ export class SessionManager {
                 } else {
                     // Desconexión temporal (red, reinicio de servidor de WhatsApp, timeout)
                     this.sockets.delete(companyId);
+                    const nextAttempt = (this.reconnectAttempts.get(companyId) ?? 0) + 1;
+                    this.reconnectAttempts.set(companyId, nextAttempt);
+                    const delayMs = computeReconnectDelayMs(nextAttempt);
 
                     await pool.query(
                         `UPDATE whatsapp_sessions 
                          SET status = 'connecting', 
-                             last_disconnect_reason = $1, updated_at = NOW() 
-                         WHERE company_id = $2`,
-                        [`Reconectando tras caída temporal (${statusCode})`, companyId]
+                             last_disconnect_reason = $1,
+                             reconnect_attempts = $2,
+                             disconnected_since = COALESCE(disconnected_since, NOW()),
+                             updated_at = NOW() 
+                         WHERE company_id = $3`,
+                        [`Reconectando tras caída temporal (código ${statusCode ?? 'desconocido'}, intento #${nextAttempt})`, nextAttempt, companyId]
                     );
 
-                    // Reintentar conexión automática tras 5 segundos
+                    // Reintentar conexión automática con backoff exponencial (5s -> 60s)
                     const timeout = setTimeout(() => {
-                        console.log(`[Empresa ${companyId}] Reintentando reconexión automática...`);
+                        console.log(`[Empresa ${companyId}] Reintentando reconexión automática (intento #${nextAttempt})...`);
                         this.initOrGetSession(companyId).catch(err => {
                             console.error(`[Empresa ${companyId}] Fallo al reconectar:`, err.message);
                         });
-                    }, 5000);
+                    }, delayMs);
 
                     this.reconnectTimeouts.set(companyId, timeout);
                 }
@@ -199,6 +280,7 @@ export class SessionManager {
 
         const sock = this.sockets.get(companyId);
         this.connectedCompanies.delete(companyId);
+        this.reconnectAttempts.delete(companyId);
         if (sock) {
             try {
                 await sock.logout();
@@ -219,6 +301,8 @@ export class SessionManager {
             `UPDATE whatsapp_sessions 
              SET status = 'disconnected', qr_code = null, is_active = false, 
                  last_disconnect_reason = 'Desconectado manualmente desde el panel',
+                 reconnect_attempts = 0,
+                 disconnected_since = NOW(),
                  updated_at = NOW() 
              WHERE company_id = $1`,
             [companyId]
